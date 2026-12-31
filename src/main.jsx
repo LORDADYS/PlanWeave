@@ -49,8 +49,12 @@ function App() {
   const [user, setUser] = useState(null);
   const [authOpen, setAuthOpen] = useState(false);
   const [authMode, setAuthMode] = useState('login');
-  const [email, setEmail] = useState('');
+  const [login, setLogin] = useState('');
+  const [atNickname, setAtNickname] = useState('');
+  const [atProfile, setAtProfile] = useState('');
   const [password, setPassword] = useState('');
+  const [backupPassword, setBackupPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
   const [authError, setAuthError] = useState('');
   const [busy, setBusy] = useState(false);
   const [saveStatus, setSaveStatus] = useState('Локально');
@@ -124,9 +128,15 @@ function App() {
   async function submitAuth(event) {
     event.preventDefault(); setBusy(true); setAuthError('');
     try {
-      const path = authMode === 'register' ? '/api/register' : '/api/login';
-      const result = await api(path, { method: 'POST', body: JSON.stringify({ email, password }) });
-      setUser(result.user); setAuthOpen(false); setPassword('');
+      const path = authMode === 'register' ? '/api/register' : authMode === 'recover' ? '/api/recover' : '/api/login';
+      const payload = authMode === 'register'
+        ? { login, atNickname, atProfile, password, backupPassword }
+        : authMode === 'recover'
+          ? { login, backupPassword, newPassword }
+          : { login, password };
+      const result = await api(path, { method: 'POST', body: JSON.stringify(payload) });
+      setUser(result.user); setAuthOpen(false);
+      setPassword(''); setBackupPassword(''); setNewPassword('');
     } catch (error) { setAuthError(error.message); }
     finally { setBusy(false); }
   }
@@ -193,14 +203,21 @@ function App() {
       <form className="auth-card" onSubmit={submitAuth}>
         <button type="button" className="modal-close" onClick={() => setAuthOpen(false)}>×</button>
         <div className="brand auth-brand"><div className="brand-mark">P</div><span>PlanWeave</span></div>
-        <h2>{authMode === 'login' ? 'С возвращением' : 'Создать аккаунт'}</h2>
-        <p>Сохраняй проекты и открывай их на разных устройствах.</p>
-        <label>Email<input type="email" autoComplete="email" required value={email} onChange={e => setEmail(e.target.value)} /></label>
-        <label>Пароль<input type="password" autoComplete={authMode === 'login' ? 'current-password' : 'new-password'} minLength={12} required value={password} onChange={e => setPassword(e.target.value)} /></label>
-        <small>Минимум 12 символов.</small>
+        <h2>{authMode === 'login' ? 'С возвращением' : authMode === 'register' ? 'Создать аккаунт' : 'Восстановить доступ'}</h2>
+        <p>{authMode === 'recover' ? 'Введи логин и резервный пароль, чтобы задать новый основной пароль.' : 'Для аккаунта PlanWeave понадобится логин и профиль Author.Today.'}</p>
+        <label>Логин<input autoComplete="username" minLength={3} maxLength={30} required value={login} onChange={e => setLogin(e.target.value)} placeholder="Твой логин PlanWeave" /></label>
+        {authMode === 'register' && <>
+          <label>Никнейм на Author.Today<input required minLength={2} maxLength={60} value={atNickname} onChange={e => setAtNickname(e.target.value)} placeholder="Имя автора на Author.Today" /></label>
+          <label>Профиль Author.Today — часть после /u/<input required maxLength={80} value={atProfile} onChange={e => setAtProfile(e.target.value)} placeholder="Например, 123456" /></label>
+        </>}
+        {authMode !== 'recover' && <label>Основной пароль<input type="password" autoComplete={authMode === 'login' ? 'current-password' : 'new-password'} minLength={12} maxLength={128} required value={password} onChange={e => setPassword(e.target.value)} /></label>}
+        {authMode !== 'login' && <label>{authMode === 'recover' ? 'Резервный пароль' : 'Резервный пароль (для восстановления)'}<input type="password" autoComplete="new-password" minLength={12} maxLength={128} required value={backupPassword} onChange={e => setBackupPassword(e.target.value)} /></label>}
+        {authMode === 'recover' && <label>Новый основной пароль<input type="password" autoComplete="new-password" minLength={12} maxLength={128} required value={newPassword} onChange={e => setNewPassword(e.target.value)} /></label>}
+        {authMode === 'register' && <small>Оба пароля должны быть разными и содержать не менее 12 символов. Резервный пароль понадобится, если забудешь основной.</small>}
         {authError && <div className="auth-error">{authError}</div>}
-        <button className="share-button auth-submit" disabled={busy}>{busy ? 'Подожди…' : authMode === 'login' ? 'Войти' : 'Зарегистрироваться'}</button>
-        <button type="button" className="auth-switch" onClick={() => { setAuthMode(v => v === 'login' ? 'register' : 'login'); setAuthError(''); }}>{authMode === 'login' ? 'Нет аккаунта? Создать' : 'Уже есть аккаунт? Войти'}</button>
+        <button className="share-button auth-submit" disabled={busy}>{busy ? 'Подожди…' : authMode === 'login' ? 'Войти' : authMode === 'register' ? 'Зарегистрироваться' : 'Изменить основной пароль'}</button>
+        {authMode === 'login' && <button type="button" className="auth-switch" onClick={() => { setAuthMode('recover'); setAuthError(''); }}>Забыл основной пароль?</button>}
+        <button type="button" className="auth-switch" onClick={() => { setAuthMode(v => v === 'login' ? 'register' : 'login'); setAuthError(''); }}>{authMode === 'register' ? 'Уже есть аккаунт? Войти' : 'Нет аккаунта? Создать'}</button>
       </form>
     </div>}
   </div>;
