@@ -34,3 +34,11 @@ ALTER TABLE users ADD COLUMN backup_password_hash TEXT;
 ALTER TABLE users ADD COLUMN backup_password_salt TEXT;
 CREATE UNIQUE INDEX IF NOT EXISTS users_login_unique_idx ON users(login) WHERE login IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS users_at_profile_unique_idx ON users(at_profile) WHERE at_profile IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS auth_attempts (
+  fingerprint TEXT NOT NULL,
+  action TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  window_started_at TEXT NOT NULL,
+  PRIMARY KEY (fingerprint, action)
+);
