@@ -78,7 +78,7 @@ export async function onRequest({ request, env }) {
       const atProfile = String(input.atProfile || "").trim().replace(/^https?:\/\/(www\.)?author\.today\/u\//i, "").replace(/^\//, "").replace(/\/$/, "");
       const password = String(input.password || "");
       const backupPassword = String(input.backupPassword || "");
-      if (!/^[a-z0-9][a-z0-9_.-]{2,29}$/.test(login)) return fail("Логин: 3–30 символов, латинские буквы, цифры, точка, дефис или подчёркивание.");
+      if (!/^[\p{L}\p{N}][\p{L}\p{N}_.-]{2,29}$/u.test(login)) return fail("Логин: 3–30 символов, латинские буквы, цифры, точка, дефис или подчёркивание.");
       if (atNickname.length < 2 || atNickname.length > 60) return fail("Укажи никнейм Author.Today длиной от 2 до 60 символов.");
       if (!/^[A-Za-z0-9_-]{1,80}$/.test(atProfile)) return fail("Укажи часть ссылки профиля Author.Today после /u/.");
       if (password.length < 12 || password.length > 128) return fail("Основной пароль должен содержать от 12 до 128 символов.");
@@ -119,6 +119,7 @@ export async function onRequest({ request, env }) {
       const salt = user?.backup_password_salt || newSalt();
       const hash = await passwordHash(backupPassword, salt);
       if (!user || !user.backup_password_hash || hash !== user.backup_password_hash) return fail("Неверный логин или резервный пароль.", 401);
+      if (newPassword === backupPassword) return fail("Новый основной пароль должен отличаться от резервного.");
       const newSaltValue = newSalt();
       const newHash = await passwordHash(newPassword, newSaltValue);
       await db.prepare("UPDATE users SET password_hash=?,password_salt=? WHERE id=?").bind(newHash, newSaltValue, user.id).run();
