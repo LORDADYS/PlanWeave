@@ -1,0 +1,154 @@
+const encoder = new TextEncoder();
+const SESSION_DAYS = 30;
+const PASSWORD_ITERATIONS = 310000;
+
+function json(data, status = 200, headers = {}) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...headers },
+  });
+}
+function fail(message, status = 400) { return json({ error: message }, status); }
+function cookieValue(request, name) {
+  const raw = request.headers.get("Cookie") || "";
+  const item = raw.split(";").map(v => v.trim()).find(v => v.startsWith(name + "="));
+  return item ? decodeURIComponent(item.slice(name.length + 1)) : null;
+}
+function cookie(token, maxAge) {
+  return `pw_session=${encodeURIComponent(token)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${maxAge}`;
+}
+function validOrigin(request) {
+  const origin = request.headers.get("Origin");
+  if (!origin) return true;
+  try { return new URL(origin).host === new URL(request.url).host; } catch { return false; }
+}
+async function digest(value) {
+  const bytes = await crypto.subtle.digest("SHA-256", encoder.encode(value));
+  return [...new Uint8Array(bytes)].map(x => x.toString(16).padStart(2, "0")).join("");
+}
+function randomToken() {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  return [...bytes].map(x => x.toString(16).padStart(2, "0")).join("");
+}
+async function passwordHash(password, salt) {
+  const key = await crypto.subtle.importKey("raw", encoder.encode(password), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: Uint8Array.from(atob(salt), c => c.charCodeAt(0)), iterations: PASSWORD_ITERATIONS }, key, 256);
+  return [...new Uint8Array(bits)].map(x => x.toString(16).padStart(2, "0")).join("");
+}
+function newSalt() {
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  return btoa(String.fromCharCode(...b));
+}
+async function body(request) {
+  const length = Number(request.headers.get("Content-Length") || 0);
+  if (length > 1_100_000) throw new Error("too_large");
+  return await request.json();
+}
+async function currentUser(request, db) {
+  const token = cookieValue(request, "pw_session");
+  if (!token) return null;
+  const hash = await digest(token);
+  return await db.prepare(`SELECT users.id, users.email FROM sessions JOIN users ON users.id=sessions.user_id WHERE sessions.token_hash=? AND sessions.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ','now')`).bind(hash).first();
+}
+async function createSession(userId, db) {
+  const token = randomToken();
+  const expires = new Date(Date.now() + SESSION_DAYS * 86400000).toISOString();
+  await db.prepare("INSERT INTO sessions(token_hash,user_id,expires_at) VALUES(?,?,?)").bind(await digest(token), userId, expires).run();
+  return token;
+}
+function safeProject(row) {
+  return { id: row.id, name: row.name, visibility: row.visibility, data: JSON.parse(row.data_json), createdAt: row.created_at, updatedAt: row.updated_at };
+}
+export async function onRequest({ request, env }) {
+  const db = env.DB;
+  if (!db) return fail("Database binding DB is not configured.", 503);
+  const url = new URL(request.url);
+  const route = url.pathname.replace(/\/+$/, "");
+  if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: { Allow: "GET, POST, PUT, DELETE, OPTIONS" } });
+  if (!validOrigin(request)) return fail("Cross-origin request blocked.", 403);
+  try {
+    if (route === "/api/health" && request.method === "GET") {
+      await db.prepare("SELECT 1").first();
+      return json({ ok: true, service: "PlanWeave API", version: "1.0.0.0" });
+    }
+    if (route === "/api/register" && request.method === "POST") {
+      const input = await body(request);
+      const email = String(input.email || "").trim().toLowerCase();
+      const password = String(input.password || "");
+      if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return fail("Укажи корректный email.");
+      if (password.length < 12 || password.length > 128) return fail("Пароль должен содержать от 12 до 128 символов.");
+      const existing = await db.prepare("SELECT id FROM users WHERE email=?").bind(email).first();
+      if (existing) return fail("Аккаунт с таким email уже существует.", 409);
+      const id = crypto.randomUUID();
+      const salt = newSalt();
+      const hash = await passwordHash(password, salt);
+      await db.prepare("INSERT INTO users(id,email,password_hash,password_salt) VALUES(?,?,?,?)").bind(id, email, hash, salt).run();
+      const token = await createSession(id, db);
+      return json({ user: { id, email } }, 201, { "set-cookie": cookie(token, SESSION_DAYS * 86400) });
+    }
+    if (route === "/api/login" && request.method === "POST") {
+      const input = await body(request);
+      const email = String(input.email || "").trim().toLowerCase();
+      const password = String(input.password || "");
+      const user = await db.prepare("SELECT id,email,password_hash,password_salt FROM users WHERE email=?").bind(email).first();
+      const salt = user?.password_salt || newSalt();
+      const hash = await passwordHash(password.slice(0, 128), salt);
+      if (!user || hash !== user.password_hash) return fail("Неверный email или пароль.", 401);
+      const token = await createSession(user.id, db);
+      return json({ user: { id: user.id, email: user.email } }, 200, { "set-cookie": cookie(token, SESSION_DAYS * 86400) });
+    }
+    if (route === "/api/logout" && request.method === "POST") {
+      const token = cookieValue(request, "pw_session");
+      if (token) await db.prepare("DELETE FROM sessions WHERE token_hash=?").bind(await digest(token)).run();
+      return json({ ok: true }, 200, { "set-cookie": cookie("", 0) });
+    }
+    const user = await currentUser(request, db);
+    if (route === "/api/me" && request.method === "GET") return json({ user: user ? { id: user.id, email: user.email } : null });
+    if (route.startsWith("/api/projects")) {
+      if (!user) return fail("Для этого действия нужно войти в аккаунт.", 401);
+      if (route === "/api/projects" && request.method === "GET") {
+        const rows = await db.prepare("SELECT * FROM projects WHERE owner_id=? ORDER BY updated_at DESC").bind(user.id).all();
+        return json({ projects: (rows.results || []).map(safeProject) });
+      }
+      if (route === "/api/projects" && request.method === "POST") {
+        const input = await body(request);
+        const name = String(input.name || "Новый проект").trim().slice(0, 100);
+        const data = input.data && typeof input.data === "object" ? input.data : { nodes: [], edges: [] };
+        const serialized = JSON.stringify(data);
+        if (serialized.length > 1_000_000) return fail("Проект слишком большой.", 413);
+        const count = await db.prepare("SELECT COUNT(*) AS n FROM projects WHERE owner_id=?").bind(user.id).first();
+        if (count.n >= 100) return fail("Достигнут лимит в 100 проектов.", 409);
+        const id = crypto.randomUUID();
+        await db.prepare("INSERT INTO projects(id,owner_id,name,data_json) VALUES(?,?,?,?)").bind(id, user.id, name, serialized).run();
+        const row = await db.prepare("SELECT * FROM projects WHERE id=? AND owner_id=?").bind(id, user.id).first();
+        return json({ project: safeProject(row) }, 201);
+      }
+      const match = route.match(/^\/api\/projects\/([0-9a-f-]{36})$/i);
+      if (match) {
+        const id = match[1];
+        if (request.method === "GET") {
+          const row = await db.prepare("SELECT * FROM projects WHERE id=? AND owner_id=?").bind(id, user.id).first();
+          return row ? json({ project: safeProject(row) }) : fail("Проект не найден.", 404);
+        }
+        if (request.method === "PUT") {
+          const input = await body(request);
+          const name = String(input.name || "Без названия").trim().slice(0, 100);
+          const serialized = JSON.stringify(input.data && typeof input.data === "object" ? input.data : { nodes: [], edges: [] });
+          if (serialized.length > 1_000_000) return fail("Проект слишком большой.", 413);
+          const result = await db.prepare("UPDATE projects SET name=?,data_json=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND owner_id=?").bind(name, serialized, id, user.id).run();
+          if (!result.meta?.changes) return fail("Проект не найден.", 404);
+          const row = await db.prepare("SELECT * FROM projects WHERE id=? AND owner_id=?").bind(id, user.id).first();
+          return json({ project: safeProject(row) });
+        }
+        if (request.method === "DELETE") {
+          const result = await db.prepare("DELETE FROM projects WHERE id=? AND owner_id=?").bind(id, user.id).run();
+          return result.meta?.changes ? json({ ok: true }) : fail("Проект не найден.", 404);
+        }
+      }
+    }
+    return fail("Маршрут не найден.", 404);
+  } catch (error) {
+    if (error?.message === "too_large") return fail("Запрос слишком большой.", 413);
+    return fail("Внутренняя ошибка сервера.", 500);
+  }
+}
