@@ -44,6 +44,20 @@ async function body(request) {
   if (length > 1_100_000) throw new Error("too_large");
   return await request.json();
 }
+async function checkAuthLimit(request, login, action, db) {
+  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+  const fingerprint = await digest(ip + "|" + login + "|" + action);
+  await db.prepare(`INSERT INTO auth_attempts(fingerprint,action,attempts,window_started_at) VALUES(?,?,1,datetime('now'))
+    ON CONFLICT(fingerprint,action) DO UPDATE SET
+    attempts=CASE WHEN window_started_at <= datetime('now','-15 minutes') THEN 1 ELSE attempts+1 END,
+    window_started_at=CASE WHEN window_started_at <= datetime('now','-15 minutes') THEN datetime('now') ELSE window_started_at END`).bind(fingerprint, action).run();
+  const row = await db.prepare("SELECT attempts FROM auth_attempts WHERE fingerprint=? AND action=?").bind(fingerprint, action).first();
+  await db.prepare("DELETE FROM auth_attempts WHERE window_started_at < datetime('now','-1 day')").run();
+  return { limited: Number(row?.attempts || 0) > 8, fingerprint };
+}
+async function clearAuthLimit(fingerprint, action, db) {
+  await db.prepare("DELETE FROM auth_attempts WHERE fingerprint=? AND action=?").bind(fingerprint, action).run();
+}
 async function currentUser(request, db) {
   const token = cookieValue(request, "pw_session");
   if (!token) return null;
@@ -78,7 +92,9 @@ export async function onRequest({ request, env }) {
       const atProfile = String(input.atProfile || "").trim().replace(/^https?:\/\/(www\.)?author\.today\/u\//i, "").replace(/^\//, "").replace(/\/$/, "");
       const password = String(input.password || "");
       const backupPassword = String(input.backupPassword || "");
-      if (!/^[\p{L}\p{N}][\p{L}\p{N}_.-]{2,29}$/u.test(login)) return fail("Логин: 3–30 символов, латинские буквы, цифры, точка, дефис или подчёркивание.");
+      if (!/^[\p{L}\p{N}][\p{L}\p{N}_.-]{2,29}$/u.test(login)) return fail("Логин: 3–30 символов, буквы, цифры, точка, дефис или подчёркивание.");
+      const attempt = await checkAuthLimit(request, login, "register", db);
+      if (attempt.limited) return fail("Слишком много попыток. Подожди 15 минут и попробуй снова.", 429);
       if (atNickname.length < 2 || atNickname.length > 60) return fail("Укажи никнейм Author.Today длиной от 2 до 60 символов.");
       if (!/^[A-Za-z0-9_-]{1,80}$/.test(atProfile)) return fail("Укажи часть ссылки профиля Author.Today после /u/.");
       if (password.length < 12 || password.length > 128) return fail("Основной пароль должен содержать от 12 до 128 символов.");
@@ -94,6 +110,7 @@ export async function onRequest({ request, env }) {
       const internalEmail = login + "@accounts.planweave.invalid";
       await db.prepare("INSERT INTO users(id,email,password_hash,password_salt,login,at_nickname,at_profile,backup_password_hash,backup_password_salt) VALUES(?,?,?,?,?,?,?,?,?)")
         .bind(id, internalEmail, hash, salt, login, atNickname, atProfile, backupHash, backupSalt).run();
+      await clearAuthLimit(attempt.fingerprint, "register", db);
       const token = await createSession(id, db);
       return json({ user: { id, login, atNickname, atProfile } }, 201, { "set-cookie": cookie(token, SESSION_DAYS * 86400) });
     }
@@ -102,10 +119,13 @@ export async function onRequest({ request, env }) {
       const login = String(input.login || "").trim().toLowerCase();
       const password = String(input.password || "");
       if (password.length > 128) return fail("Неверный логин или пароль.", 401);
+      const attempt = await checkAuthLimit(request, login, "login", db);
+      if (attempt.limited) return fail("Слишком много попыток входа. Подожди 15 минут.", 429);
       const user = await db.prepare("SELECT id,login,at_nickname,at_profile,password_hash,password_salt FROM users WHERE login=?").bind(login).first();
       const salt = user?.password_salt || newSalt();
       const hash = await passwordHash(password, salt);
       if (!user || hash !== user.password_hash) return fail("Неверный логин или пароль.", 401);
+      await clearAuthLimit(attempt.fingerprint, "login", db);
       const token = await createSession(user.id, db);
       return json({ user: { id: user.id, login: user.login, atNickname: user.at_nickname, atProfile: user.at_profile } }, 200, { "set-cookie": cookie(token, SESSION_DAYS * 86400) });
     }
@@ -115,10 +135,13 @@ export async function onRequest({ request, env }) {
       const backupPassword = String(input.backupPassword || "");
       const newPassword = String(input.newPassword || "");
       if (backupPassword.length > 128 || newPassword.length < 12 || newPassword.length > 128) return fail("Неверные данные восстановления или новый пароль. Новый пароль должен содержать от 12 до 128 символов.");
+      const attempt = await checkAuthLimit(request, login, "recover", db);
+      if (attempt.limited) return fail("Слишком много попыток восстановления. Подожди 15 минут.", 429);
       const user = await db.prepare("SELECT id,login,at_nickname,at_profile,backup_password_hash,backup_password_salt FROM users WHERE login=?").bind(login).first();
       const salt = user?.backup_password_salt || newSalt();
       const hash = await passwordHash(backupPassword, salt);
       if (!user || !user.backup_password_hash || hash !== user.backup_password_hash) return fail("Неверный логин или резервный пароль.", 401);
+      await clearAuthLimit(attempt.fingerprint, "recover", db);
       if (newPassword === backupPassword) return fail("Новый основной пароль должен отличаться от резервного.");
       const newSaltValue = newSalt();
       const newHash = await passwordHash(newPassword, newSaltValue);
