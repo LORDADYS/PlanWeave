@@ -25,3 +25,12 @@ CREATE TABLE IF NOT EXISTS projects (
   updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 CREATE INDEX IF NOT EXISTS projects_owner_updated_idx ON projects(owner_id, updated_at DESC);
+
+-- Account identity and independent backup credential.
+ALTER TABLE users ADD COLUMN login TEXT;
+ALTER TABLE users ADD COLUMN at_nickname TEXT;
+ALTER TABLE users ADD COLUMN at_profile TEXT;
+ALTER TABLE users ADD COLUMN backup_password_hash TEXT;
+ALTER TABLE users ADD COLUMN backup_password_salt TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS users_login_unique_idx ON users(login) WHERE login IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS users_at_profile_unique_idx ON users(at_profile) WHERE at_profile IS NOT NULL;
