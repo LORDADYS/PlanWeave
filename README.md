@@ -61,4 +61,4 @@ Do not store sensitive information in projects until the remaining security and 
 
 ## Deployment
 
-Cloudflare Pages watches the GitHub main branch and builds this project on repository changes.
+Cloudflare Pages is configured to watch all repository changes on the GitHub main branch.
