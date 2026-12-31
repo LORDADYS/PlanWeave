@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   ReactFlow, Background, Controls, MiniMap, addEdge, useEdgesState,
@@ -12,8 +12,20 @@ const initialNodes = [
   { id: '2', type: 'plan', position: { x: 390, y: 100 }, data: { title: 'Следующий шаг', body: 'Разбей цель на действия', kind: 'Заметка' } }
 ];
 const initialEdges = [{ id: 'e1-2', source: '1', target: '2', markerEnd: { type: MarkerType.ArrowClosed } }];
+const kinds = ['Задача', 'Условие', 'Заметка', 'Срок', 'Изображение'];
 
-function PlanNode({ id, data }) {
+async function api(path, options = {}) {
+  const response = await fetch(path, {
+    ...options,
+    credentials: 'same-origin',
+    headers: { 'content-type': 'application/json', ...(options.headers || {}) },
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || 'Не удалось выполнить запрос.');
+  return data;
+}
+
+function PlanNode({ data }) {
   return <div className={`plan-node kind-${data.kind.toLowerCase()}`}>
     <Handle type="target" position={Position.Left} />
     <div className="node-kind">{data.kind}</div>
@@ -34,56 +46,163 @@ function App() {
     try { return JSON.parse(localStorage.getItem('pw-edges')) || initialEdges; } catch { return initialEdges; }
   });
   const [selected, setSelected] = useState(null);
+  const [user, setUser] = useState(null);
+  const [authOpen, setAuthOpen] = useState(false);
+  const [authMode, setAuthMode] = useState('login');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [authError, setAuthError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [saveStatus, setSaveStatus] = useState('Локально');
+  const [projects, setProjects] = useState([]);
+  const projectId = useRef(null);
+  const loadedCloud = useRef(false);
+  const saveTimer = useRef(null);
 
   useEffect(() => { localStorage.setItem('pw-nodes', JSON.stringify(nodes)); }, [nodes]);
   useEffect(() => { localStorage.setItem('pw-edges', JSON.stringify(edges)); }, [edges]);
   useEffect(() => { localStorage.setItem('pw-theme', dark ? 'dark' : 'light'); }, [dark]);
 
-  const onConnect = useCallback((connection) => setEdges((eds) => addEdge({ ...connection, markerEnd: { type: MarkerType.ArrowClosed } }, eds)), [setEdges]);
+  useEffect(() => {
+    api('/api/me').then(({ user: current }) => setUser(current)).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (!user) { loadedCloud.current = false; projectId.current = null; return; }
+    let cancelled = false;
+    setSaveStatus('Загружаю проекты…');
+    api('/api/projects').then(async ({ projects: list }) => {
+      if (cancelled) return;
+      setProjects(list);
+      if (list.length) {
+        const p = list[0];
+        projectId.current = p.id;
+        setProject(p.name);
+        setNodes(p.data.nodes || []);
+        setEdges(p.data.edges || []);
+      } else {
+        const created = await api('/api/projects', { method: 'POST', body: JSON.stringify({ name: 'Мой первый план', data: { nodes, edges } }) });
+        if (cancelled) return;
+        projectId.current = created.project.id;
+        setProjects([created.project]);
+      }
+      loadedCloud.current = true;
+      setSaveStatus('В облаке');
+    }).catch(error => { if (!cancelled) setSaveStatus(error.message); });
+    return () => { cancelled = true; };
+  }, [user]);
+
+  useEffect(() => {
+    if (!user || !loadedCloud.current || !projectId.current) return;
+    setSaveStatus('Сохраняю…');
+    clearTimeout(saveTimer.current);
+    saveTimer.current = setTimeout(async () => {
+      try {
+        await api('/api/projects/' + projectId.current, {
+          method: 'PUT',
+          body: JSON.stringify({ name: project, data: { nodes, edges } }),
+        });
+        setSaveStatus('Сохранено в облаке');
+      } catch (error) { setSaveStatus(error.message); }
+    }, 700);
+    return () => clearTimeout(saveTimer.current);
+  }, [nodes, edges, project, user]);
+
+  const onConnect = useCallback((connection) => setEdges(eds => addEdge({ ...connection, markerEnd: { type: MarkerType.ArrowClosed } }, eds)), [setEdges]);
   const addNode = (kind = 'Задача') => {
-    const id = String(Date.now());
-    setNodes((nds) => [...nds, { id, type: 'plan', position: { x: 160 + nds.length * 35, y: 180 + nds.length * 28 }, data: { title: 'Новый блок', body: 'Нажми, чтобы изменить описание', kind } }]);
+    const id = crypto.randomUUID();
+    setNodes(nds => [...nds, { id, type: 'plan', position: { x: 160 + nds.length * 35, y: 180 + nds.length * 28 }, data: { title: 'Новый блок', body: 'Добавь описание', kind } }]);
   };
-  const updateSelected = (key, value) => setNodes((nds) => nds.map((n) => n.id === selected ? { ...n, data: { ...n.data, [key]: value } } : n));
-  const deleteSelected = () => { setNodes((nds) => nds.filter((n) => n.id !== selected)); setEdges((eds) => eds.filter((e) => e.source !== selected && e.target !== selected)); setSelected(null); };
-  const selectedNode = useMemo(() => nodes.find((n) => n.id === selected), [nodes, selected]);
+  const updateSelected = (key, value) => setNodes(nds => nds.map(n => n.id === selected ? { ...n, data: { ...n.data, [key]: value } } : n));
+  const deleteSelected = () => {
+    setNodes(nds => nds.filter(n => n.id !== selected));
+    setEdges(eds => eds.filter(e => e.source !== selected && e.target !== selected));
+    setSelected(null);
+  };
+  const selectedNode = useMemo(() => nodes.find(n => n.id === selected), [nodes, selected]);
+
+  async function submitAuth(event) {
+    event.preventDefault(); setBusy(true); setAuthError('');
+    try {
+      const path = authMode === 'register' ? '/api/register' : '/api/login';
+      const result = await api(path, { method: 'POST', body: JSON.stringify({ email, password }) });
+      setUser(result.user); setAuthOpen(false); setPassword('');
+    } catch (error) { setAuthError(error.message); }
+    finally { setBusy(false); }
+  }
+  async function logout() {
+    try { await api('/api/logout', { method: 'POST', body: '{}' }); } catch {}
+    setUser(null); setProjects([]); setSaveStatus('Локально');
+  }
+  async function newProject() {
+    if (!user) { setAuthOpen(true); return; }
+    try {
+      const result = await api('/api/projects', { method: 'POST', body: JSON.stringify({ name: 'Новый проект', data: { nodes: initialNodes, edges: initialEdges } }) });
+      projectId.current = result.project.id;
+      setProjects(old => [result.project, ...old]);
+      setProject(result.project.name); setNodes(result.project.data.nodes); setEdges(result.project.data.edges);
+    } catch (error) { setSaveStatus(error.message); }
+  }
+  async function switchProject(id) {
+    try {
+      const result = await api('/api/projects/' + id);
+      projectId.current = id;
+      setProject(result.project.name);
+      setNodes(result.project.data.nodes || []);
+      setEdges(result.project.data.edges || []);
+      setSaveStatus('Загружено из облака');
+    } catch (error) { setSaveStatus(error.message); }
+  }
 
   return <div className={dark ? 'app dark' : 'app'}>
     <header className="topbar">
       <div className="brand"><div className="brand-mark">P</div><span>PlanWeave</span></div>
-      <input className="project-name" value={project} onChange={(e) => setProject(e.target.value)} aria-label="Название проекта" />
+      {user && projects.length > 1 ? <select className="project-picker" value={projectId.current || ''} onChange={e => switchProject(e.target.value)}>{projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select> : <input className="project-name" value={project} onChange={e => setProject(e.target.value)} aria-label="Название проекта" />}
       <div className="top-actions">
-        <span className="save-status">● Сохранено локально</span>
-        <button className="icon-button" onClick={() => setDark((v) => !v)}>{dark ? '☀' : '☾'} Тема</button>
-        <button className="share-button" onClick={() => { navigator.clipboard?.writeText(location.href); alert('Ссылка на демо скопирована. Публичный доступ появится после подключения аккаунтов.'); }}>Поделиться</button>
+        <span className="save-status">● {user ? saveStatus : 'Только в этом браузере'}</span>
+        <button className="icon-button" onClick={() => setDark(v => !v)}>{dark ? '☀' : '☾'} Тема</button>
+        <button className="icon-button" onClick={newProject}>＋ Проект</button>
+        {user ? <button className="share-button" onClick={logout}>Выйти</button> : <button className="share-button" onClick={() => setAuthOpen(true)}>Войти</button>}
       </div>
     </header>
     <div className="workspace">
       <aside className="sidebar">
         <div className="side-heading">Блоки</div>
         <p className="side-hint">Добавляй элементы на холст и соединяй их.</p>
-        {['Задача', 'Условие', 'Заметка', 'Срок', 'Изображение'].map((kind) => <button className="add-block" key={kind} onClick={() => addNode(kind)}><span className="plus">＋</span>{kind}</button>)}
-        <div className="sidebar-bottom"><strong>Быстрый старт</strong><p>Выбери блок, перетащи его и соедини с другим блоком за круглые маркеры.</p></div>
+        {kinds.map(kind => <button className="add-block" key={kind} onClick={() => addNode(kind)}><span className="plus">＋</span>{kind}</button>)}
+        <div className="sidebar-bottom"><strong>Быстрый старт</strong><p>Перетаскивай блоки и соединяй их за круглые маркеры.</p></div>
       </aside>
       <main className="canvas-wrap">
         <div className="canvas-toolbar"><span>Холст проекта</span><span className="toolbar-note">Перетаскивай · Соединяй · Масштабируй</span></div>
         <ReactFlow nodes={nodes} edges={edges} nodeTypes={nodeTypes} onNodesChange={onNodesChange} onEdgesChange={onEdgesChange} onConnect={onConnect} onNodeClick={(_, node) => setSelected(node.id)} onPaneClick={() => setSelected(null)} fitView>
-          <Background gap={22} size={1} />
-          <Controls />
-          <MiniMap pannable zoomable />
+          <Background gap={22} size={1} /><Controls /><MiniMap pannable zoomable />
         </ReactFlow>
       </main>
       <aside className="inspector">
         <div className="side-heading">Свойства</div>
         {selectedNode ? <>
-          <label>Тип блока<select value={selectedNode.data.kind} onChange={(e) => updateSelected('kind', e.target.value)}>{['Задача','Условие','Заметка','Срок','Изображение'].map(k => <option key={k}>{k}</option>)}</select></label>
-          <label>Заголовок<input value={selectedNode.data.title} onChange={(e) => updateSelected('title', e.target.value)} /></label>
-          <label>Описание<textarea rows="5" value={selectedNode.data.body} onChange={(e) => updateSelected('body', e.target.value)} /></label>
+          <label>Тип блока<select value={selectedNode.data.kind} onChange={e => updateSelected('kind', e.target.value)}>{kinds.map(k => <option key={k}>{k}</option>)}</select></label>
+          <label>Заголовок<input value={selectedNode.data.title} onChange={e => updateSelected('title', e.target.value)} /></label>
+          <label>Описание<textarea rows="5" value={selectedNode.data.body} onChange={e => updateSelected('body', e.target.value)} /></label>
           <button className="delete-button" onClick={deleteSelected}>Удалить блок</button>
         </> : <p className="empty-state">Выбери блок на холсте, чтобы изменить его свойства.</p>}
-        <div className="sidebar-bottom"><strong>Сохранение</strong><p>Изменения автоматически сохраняются в этом браузере.</p></div>
+        <div className="sidebar-bottom"><strong>Сохранение</strong><p>{user ? 'Проект автоматически сохраняется в облаке.' : 'Войди в аккаунт, чтобы включить облачное сохранение.'}</p></div>
       </aside>
     </div>
+    {authOpen && <div className="modal-backdrop" onMouseDown={e => { if (e.target === e.currentTarget) setAuthOpen(false); }}>
+      <form className="auth-card" onSubmit={submitAuth}>
+        <button type="button" className="modal-close" onClick={() => setAuthOpen(false)}>×</button>
+        <div className="brand auth-brand"><div className="brand-mark">P</div><span>PlanWeave</span></div>
+        <h2>{authMode === 'login' ? 'С возвращением' : 'Создать аккаунт'}</h2>
+        <p>Сохраняй проекты и открывай их на разных устройствах.</p>
+        <label>Email<input type="email" autoComplete="email" required value={email} onChange={e => setEmail(e.target.value)} /></label>
+        <label>Пароль<input type="password" autoComplete={authMode === 'login' ? 'current-password' : 'new-password'} minLength={12} required value={password} onChange={e => setPassword(e.target.value)} /></label>
+        <small>Минимум 12 символов.</small>
+        {authError && <div className="auth-error">{authError}</div>}
+        <button className="share-button auth-submit" disabled={busy}>{busy ? 'Подожди…' : authMode === 'login' ? 'Войти' : 'Зарегистрироваться'}</button>
+        <button type="button" className="auth-switch" onClick={() => { setAuthMode(v => v === 'login' ? 'register' : 'login'); setAuthError(''); }}>{authMode === 'login' ? 'Нет аккаунта? Создать' : 'Уже есть аккаунт? Войти'}</button>
+      </form>
+    </div>}
   </div>;
 }
 createRoot(document.getElementById('root')).render(<App />);
