@@ -217,7 +217,7 @@ function App() {
         {authError && <div className="auth-error">{authError}</div>}
         <button className="share-button auth-submit" disabled={busy}>{busy ? 'Подожди…' : authMode === 'login' ? 'Войти' : authMode === 'register' ? 'Зарегистрироваться' : 'Изменить основной пароль'}</button>
         {authMode === 'login' && <button type="button" className="auth-switch" onClick={() => { setAuthMode('recover'); setAuthError(''); }}>Забыл основной пароль?</button>}
-        <button type="button" className="auth-switch" onClick={() => { setAuthMode(v => v === 'login' ? 'register' : 'login'); setAuthError(''); }}>{authMode === 'register' ? 'Уже есть аккаунт? Войти' : 'Нет аккаунта? Создать'}</button>
+        <button type="button" className="auth-switch" onClick={() => { setAuthMode(v => v === 'login' ? 'register' : 'login'); setAuthError(''); }}>{authMode === 'register' ? 'Уже есть аккаунт? Войти' : authMode === 'recover' ? 'Назад ко входу' : 'Нет аккаунта? Создать'}</button>
       </form>
     </div>}
   </div>;
