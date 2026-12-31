@@ -90,9 +90,10 @@ export async function onRequest({ request, env }) {
       const input = await body(request);
       const email = String(input.email || "").trim().toLowerCase();
       const password = String(input.password || "");
+      if (password.length > 128) return fail("Неверный email или пароль.", 401);
       const user = await db.prepare("SELECT id,email,password_hash,password_salt FROM users WHERE email=?").bind(email).first();
       const salt = user?.password_salt || newSalt();
-      const hash = await passwordHash(password.slice(0, 128), salt);
+      const hash = await passwordHash(password, salt);
       if (!user || hash !== user.password_hash) return fail("Неверный email или пароль.", 401);
       const token = await createSession(user.id, db);
       return json({ user: { id: user.id, email: user.email } }, 200, { "set-cookie": cookie(token, SESSION_DAYS * 86400) });
