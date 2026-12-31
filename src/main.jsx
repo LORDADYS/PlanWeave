@@ -216,8 +216,11 @@ function App() {
         {authMode === 'register' && <small>Оба пароля должны быть разными и содержать не менее 12 символов. Резервный пароль понадобится, если забудешь основной.</small>}
         {authError && <div className="auth-error">{authError}</div>}
         <button className="share-button auth-submit" disabled={busy}>{busy ? 'Подожди…' : authMode === 'login' ? 'Войти' : authMode === 'register' ? 'Зарегистрироваться' : 'Изменить основной пароль'}</button>
-        {authMode === 'login' && <button type="button" className="auth-switch" onClick={() => { setAuthMode('recover'); setAuthError(''); }}>Забыл основной пароль?</button>}
-        <button type="button" className="auth-switch" onClick={() => { setAuthMode(v => v === 'login' ? 'register' : 'login'); setAuthError(''); }}>{authMode === 'register' ? 'Уже есть аккаунт? Войти' : authMode === 'recover' ? 'Назад ко входу' : 'Нет аккаунта? Создать'}</button>
+        <div className="auth-tabs" role="tablist" aria-label="Действия с аккаунтом">
+          <button type="button" role="tab" aria-selected={authMode === 'login'} className={authMode === 'login' ? 'auth-tab active' : 'auth-tab'} onClick={() => { setAuthMode('login'); setAuthError(''); }}>Вход</button>
+          <button type="button" role="tab" aria-selected={authMode === 'register'} className={authMode === 'register' ? 'auth-tab active' : 'auth-tab'} onClick={() => { setAuthMode('register'); setAuthError(''); }}>Регистрация</button>
+          <button type="button" role="tab" aria-selected={authMode === 'recover'} className={authMode === 'recover' ? 'auth-tab active' : 'auth-tab'} onClick={() => { setAuthMode('recover'); setAuthError(''); }}>Восстановление</button>
+        </div>
       </form>
     </div>}
   </div>;
