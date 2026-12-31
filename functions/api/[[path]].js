@@ -48,7 +48,7 @@ async function currentUser(request, db) {
   const token = cookieValue(request, "pw_session");
   if (!token) return null;
   const hash = await digest(token);
-  return await db.prepare(`SELECT users.id, users.email FROM sessions JOIN users ON users.id=sessions.user_id WHERE sessions.token_hash=? AND sessions.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ','now')`).bind(hash).first();
+  return await db.prepare(`SELECT users.id, users.login, users.at_nickname, users.at_profile FROM sessions JOIN users ON users.id=sessions.user_id WHERE sessions.token_hash=? AND sessions.expires_at > strftime('%Y-%m-%dT%H:%M:%fZ','now')`).bind(hash).first();
 }
 async function createSession(userId, db) {
   const token = randomToken();
@@ -73,30 +73,58 @@ export async function onRequest({ request, env }) {
     }
     if (route === "/api/register" && request.method === "POST") {
       const input = await body(request);
-      const email = String(input.email || "").trim().toLowerCase();
+      const login = String(input.login || "").trim().toLowerCase();
+      const atNickname = String(input.atNickname || "").trim();
+      const atProfile = String(input.atProfile || "").trim().replace(/^https?:\/\/(www\.)?author\.today\/u\//i, "").replace(/^\//, "").replace(/\/$/, "");
       const password = String(input.password || "");
-      if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return fail("Укажи корректный email.");
-      if (password.length < 12 || password.length > 128) return fail("Пароль должен содержать от 12 до 128 символов.");
-      const existing = await db.prepare("SELECT id FROM users WHERE email=?").bind(email).first();
-      if (existing) return fail("Аккаунт с таким email уже существует.", 409);
+      const backupPassword = String(input.backupPassword || "");
+      if (!/^[a-z0-9][a-z0-9_.-]{2,29}$/.test(login)) return fail("Логин: 3–30 символов, латинские буквы, цифры, точка, дефис или подчёркивание.");
+      if (atNickname.length < 2 || atNickname.length > 60) return fail("Укажи никнейм Author.Today длиной от 2 до 60 символов.");
+      if (!/^[A-Za-z0-9_-]{1,80}$/.test(atProfile)) return fail("Укажи часть ссылки профиля Author.Today после /u/.");
+      if (password.length < 12 || password.length > 128) return fail("Основной пароль должен содержать от 12 до 128 символов.");
+      if (backupPassword.length < 12 || backupPassword.length > 128) return fail("Резервный пароль должен содержать от 12 до 128 символов.");
+      if (password === backupPassword) return fail("Основной и резервный пароли должны отличаться.");
+      const existing = await db.prepare("SELECT id FROM users WHERE login=? OR at_profile=?").bind(login, atProfile).first();
+      if (existing) return fail("Этот логин или адрес профиля Author.Today уже используется.", 409);
       const id = crypto.randomUUID();
       const salt = newSalt();
+      const backupSalt = newSalt();
       const hash = await passwordHash(password, salt);
-      await db.prepare("INSERT INTO users(id,email,password_hash,password_salt) VALUES(?,?,?,?)").bind(id, email, hash, salt).run();
+      const backupHash = await passwordHash(backupPassword, backupSalt);
+      const internalEmail = login + "@accounts.planweave.invalid";
+      await db.prepare("INSERT INTO users(id,email,password_hash,password_salt,login,at_nickname,at_profile,backup_password_hash,backup_password_salt) VALUES(?,?,?,?,?,?,?,?,?)")
+        .bind(id, internalEmail, hash, salt, login, atNickname, atProfile, backupHash, backupSalt).run();
       const token = await createSession(id, db);
-      return json({ user: { id, email } }, 201, { "set-cookie": cookie(token, SESSION_DAYS * 86400) });
+      return json({ user: { id, login, atNickname, atProfile } }, 201, { "set-cookie": cookie(token, SESSION_DAYS * 86400) });
     }
     if (route === "/api/login" && request.method === "POST") {
       const input = await body(request);
-      const email = String(input.email || "").trim().toLowerCase();
+      const login = String(input.login || "").trim().toLowerCase();
       const password = String(input.password || "");
-      if (password.length > 128) return fail("Неверный email или пароль.", 401);
-      const user = await db.prepare("SELECT id,email,password_hash,password_salt FROM users WHERE email=?").bind(email).first();
+      if (password.length > 128) return fail("Неверный логин или пароль.", 401);
+      const user = await db.prepare("SELECT id,login,at_nickname,at_profile,password_hash,password_salt FROM users WHERE login=?").bind(login).first();
       const salt = user?.password_salt || newSalt();
       const hash = await passwordHash(password, salt);
-      if (!user || hash !== user.password_hash) return fail("Неверный email или пароль.", 401);
+      if (!user || hash !== user.password_hash) return fail("Неверный логин или пароль.", 401);
       const token = await createSession(user.id, db);
-      return json({ user: { id: user.id, email: user.email } }, 200, { "set-cookie": cookie(token, SESSION_DAYS * 86400) });
+      return json({ user: { id: user.id, login: user.login, atNickname: user.at_nickname, atProfile: user.at_profile } }, 200, { "set-cookie": cookie(token, SESSION_DAYS * 86400) });
+    }
+    if (route === "/api/recover" && request.method === "POST") {
+      const input = await body(request);
+      const login = String(input.login || "").trim().toLowerCase();
+      const backupPassword = String(input.backupPassword || "");
+      const newPassword = String(input.newPassword || "");
+      if (backupPassword.length > 128 || newPassword.length < 12 || newPassword.length > 128) return fail("Неверные данные восстановления или новый пароль. Новый пароль должен содержать от 12 до 128 символов.");
+      const user = await db.prepare("SELECT id,login,at_nickname,at_profile,backup_password_hash,backup_password_salt FROM users WHERE login=?").bind(login).first();
+      const salt = user?.backup_password_salt || newSalt();
+      const hash = await passwordHash(backupPassword, salt);
+      if (!user || !user.backup_password_hash || hash !== user.backup_password_hash) return fail("Неверный логин или резервный пароль.", 401);
+      const newSaltValue = newSalt();
+      const newHash = await passwordHash(newPassword, newSaltValue);
+      await db.prepare("UPDATE users SET password_hash=?,password_salt=? WHERE id=?").bind(newHash, newSaltValue, user.id).run();
+      await db.prepare("DELETE FROM sessions WHERE user_id=?").bind(user.id).run();
+      const token = await createSession(user.id, db);
+      return json({ user: { id: user.id, login: user.login, atNickname: user.at_nickname, atProfile: user.at_profile } }, 200, { "set-cookie": cookie(token, SESSION_DAYS * 86400) });
     }
     if (route === "/api/logout" && request.method === "POST") {
       const token = cookieValue(request, "pw_session");
@@ -104,7 +132,7 @@ export async function onRequest({ request, env }) {
       return json({ ok: true }, 200, { "set-cookie": cookie("", 0) });
     }
     const user = await currentUser(request, db);
-    if (route === "/api/me" && request.method === "GET") return json({ user: user ? { id: user.id, email: user.email } : null });
+    if (route === "/api/me" && request.method === "GET") return json({ user: user ? { id: user.id, login: user.login, atNickname: user.at_nickname, atProfile: user.at_profile } : null });
     if (route.startsWith("/api/projects")) {
       if (!user) return fail("Для этого действия нужно войти в аккаунт.", 401);
       if (route === "/api/projects" && request.method === "GET") {
