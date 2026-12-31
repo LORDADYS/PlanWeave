@@ -57,3 +57,8 @@ The Pages project requires a D1 binding named `DB`.
 - A deployment and smoke-test pass is still required.
 
 Do not store sensitive information in projects until the remaining security and privacy work is completed.
+
+
+## Deployment
+
+Cloudflare Pages watches the GitHub main branch and builds this project on repository changes.
